@@ -256,7 +256,7 @@ void tma_store_4d(const void *tmap_ptr, uint32_t smem_addr,
        "r"(smem_addr), "l"(cache_policy) : "memory");
 }
 
-__device__ __forceinline__
+__device__ __forceinline__wwha
 void cp_async_bulk_commit_group() {
   asm volatile("cp.async.bulk.commit_group;");
 }
@@ -273,6 +273,10 @@ void cp_async_bulk_wait_group_read() {
 
 __device__ __forceinline__
 constexpr uint64_t desc_encode(uint64_t x) {
+  /*
+  keep low 18 bits. that is all we need for descriptors
+  divide by 16 because the descriptor expects in 16B units
+  */
   return (x & 0x3FFFFULL) >> 4ULL;
 }
 
@@ -305,6 +309,7 @@ uint32_t elect_sync() {
 // mbarrier helpers
 // ═══════════════════════════════════════════════════════════════════
 
+// always initalize current phase as 0 
 __device__ __forceinline__
 void mbarrier_init(uint32_t mbar_addr, int count) {
   asm volatile("mbarrier.init.shared::cta.b64 [%0], %1;" :: "r"(mbar_addr), "r"(count));
@@ -370,16 +375,22 @@ void tcgen05_relinquish_alloc_permit() {
 // Instruction descriptor: bf16 inputs → fp32 accumulator
 __device__ __forceinline__
 constexpr uint32_t make_tcgen05_idesc(int MMA_M, int MMA_N) {
-  return (1U << 4U)   // dtype = FP32
+  return (1U << 4U)   // dtype of accumulator = FP32
        | (1U << 7U)   // atype = BF16
        | (1U << 10U)  // btype = BF16
-       | ((uint32_t)(MMA_N >> 3U) << 17U)
-       | ((uint32_t)(MMA_M >> 4U) << 24U);
+       | ((uint32_t)(MMA_N >> 3U) << 17U) // N / 8  → bits starting at 17
+       | ((uint32_t)(MMA_M >> 4U) << 24U); // M / 16 → bits starting at 24
 }
 
 __device__ __forceinline__
 void tcgen05_mma(uint32_t taddr, uint64_t a_desc, uint64_t b_desc,
                  uint32_t i_desc, int enable_input_d) {
+  /*
+  .kind::f16: Selects the 16-bit floating-point MMA family. We further refine it to a = bf16, b = bf16
+  there are others like .kind::tf32,...
+  CTA group 1: one CTA owns the operands/output
+  CTA group 2: two peer CTAs cooperate and can use their combined TMEM
+  */
   asm volatile(
     "{\n\t"
     ".reg .pred p;\n\t"
@@ -420,8 +431,7 @@ template<> struct ptx_str<SHAPE::_16x128b> { static constexpr char value[] = ".1
 template<> struct ptx_str<SHAPE::_16x256b> { static constexpr char value[] = ".16x256b"; };
 template<> struct ptx_str<SHAPE::_16x32bx2>{ static constexpr char value[] = ".16x32bx2"; };
 
-// each 32x32b tile uses 1 register per thread
-// each 16x256b tile uses 4 registers per thread
+
 template <SHAPE shape> struct _regs_per_tile{};
 template<> struct _regs_per_tile<SHAPE::_32x32b>  { static constexpr int value = 1; };
 template<> struct _regs_per_tile<SHAPE::_16x128b> { static constexpr int value = 2; };
@@ -677,6 +687,9 @@ void fence_proxy_async_shared_cta() {
   asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
 }
 
+/*
+When a thread executes it, that thread waits at barrier number barrier until count threads in the same CUDA block have arrived there.
+*/
 template <uint32_t barrier>
 __device__ __forceinline__
 void bar_sync(uint32_t count) {
@@ -701,6 +714,18 @@ void ldmatrix(void *data_, uint32_t addr) {
                 : "=r"(data[0]), "=r"(data[1]), "=r"(data[2]), "=r"(data[3])
                 : "r"(addr));
 }
+
+/*
+ldmatrix.sync.aligned.m8n8.x1.shared.b16 vs ldmatrix.sync.aligned.m8n8.x1.trans.shared.b16
+Both instructions collectively load a matrix from shared memory into registers across the 32 threads of a warp
+with ldmatrix: thread 0 -> (0,0) (0,1). 1 -> (0, 2) (0,3) and so on.
+with ldmatrix.trans thread 0 -> (0,0), (1,0) 1-> (2,0), (3, 0).. 4 -> (0,1), (1,1)..
+Essentially, ldmatrix.trans(A) produces the same register distribution as ldmatrix(Aᵀ) would.
+
+.x4 -> Each thread receives four 32-bit registers, containing eight BF16 elements in total.
+ldmatrix_trans<4> transposes the register distribution within each individual 8×8 tile. It does not transpose an entire 16×16 matrix by also exchanging the off-diagonal tiles.
+can work with chatgpt to visualize if needed
+*/
 
 template <int num>
 __device__ __forceinline__
@@ -793,6 +818,12 @@ void stg_u32x8_fast(void *ptr, const void *data_) {
       "r"(data[0]), "r"(data[1]), "r"(data[2]), "r"(data[3]),
       "r"(data[4]), "r"(data[5]), "r"(data[6]), "r"(data[7]));
 }
+
+/*
+__shfl_sync(mask, var, srcLane)
+here we are saying every lane (mask is all ones) receives x from lane 0
+warp_uniform(x) makes x identical in every lane by broadcasting lane 0’s copy
+*/
 
 template <typename T>
 __device__ inline

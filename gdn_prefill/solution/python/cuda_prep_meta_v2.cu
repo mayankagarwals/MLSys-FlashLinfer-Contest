@@ -39,6 +39,10 @@ void prep_meta_v2_kernel(
   // iter2 | a0    | a0+a1 | a0+a1+a2 | a0+a1+a2+a3
   int cu_num_chunks = num_chunks;
   for (int i = 1; i < WARP_SIZE; i *= 2) {
+    // receive value from lane - i (lower lane)
+    // i = 1: 0 -> 1, 1 -> 2, 2 -> 3, 3 -> 4, ...
+    // i = 2: 0 -> 2, 1 -> 3, 2 -> 4, 3 -> 5, ...
+    // i = 4: 0 -> 4, 1 -> 5, 2 -> 6, 3 -> 7, ...
     int lower = __shfl_up_sync(0xFFFF'FFFF, cu_num_chunks, i);  // from lower lane
     if (lane_id >= i)
       cu_num_chunks += lower;
@@ -71,8 +75,8 @@ void prep_meta_v2_kernel(
 
 void prep_meta_v2(
   TensorView cu_seqlens,    // [N+1]
-  TensorView chunk_indices, // [total_num_chunks, 2]
-  TensorView chunk_offsets  // [N+1]
+  TensorView chunk_indices, // [total_num_chunks, 2], entries are [sequence_id, local_chunk_id]
+  TensorView chunk_offsets  // [N+1]  # chunk_offsets[i]     = first chunk for sequence i
 ) {
   const int64_t N = cu_seqlens.size(0) - 1;
 
@@ -80,6 +84,16 @@ void prep_meta_v2(
   auto *chunk_indices_ptr = reinterpret_cast<int32_t *>(chunk_indices.data_ptr());
   auto *chunk_offsets_ptr = reinterpret_cast<int32_t *>(chunk_offsets.data_ptr());
 
+  /*
+  This macro selects a one-block CUDA launch with the smallest supported thread count that can cover all N sequences.
+  - N > 256 matches no branch, so no kernel is launched; the comment documents that limit.
+  if (false) {}
+else if (N <= 32)  launch kernel<1> with 32 threads;
+else if (N <= 64)  launch kernel<2> with 64 threads;
+else if (N <= 128) launch kernel<4> with 128 threads;
+else if (N <= 256) launch kernel<8> with 256 threads;
+  
+  */
 #define DISPATCH(NUM_WARPS) else if (N <= NUM_WARPS * WARP_SIZE) \
   prep_meta_v2_kernel<NUM_WARPS><<<1, NUM_WARPS * WARP_SIZE>>>(cu_seqlens_ptr, chunk_indices_ptr, chunk_offsets_ptr, N);
 
