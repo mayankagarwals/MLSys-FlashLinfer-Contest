@@ -116,7 +116,7 @@ def run(
     # per chunk intermediate state
     h = k.new_empty(upper_bound_chunks, H, V_dim, K_dim)
     final_state = torch.empty_like(state, dtype=torch.float32)
-    v_new = q.new_empty(pad_T, H, V_dim)
+    v_new = q.new_emptyv
     v_new_chunks = v_new.view(upper_bound_chunks, BT, H, V_dim)
 
     profiler = None

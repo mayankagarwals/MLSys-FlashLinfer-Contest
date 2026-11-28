@@ -188,7 +188,7 @@ void h_v2b_kernel_cutlass(
   constexpr int nregs_lo = 24;
   constexpr int nregs_hi = 240;
 
-  if (warp_id == 0) {
+  if (warp_id == 0) {S
     // init mbar
     if (elect_sync()) {
       for (int i = 0; i < NUM_STAGES; i++) {
@@ -225,8 +225,9 @@ void h_v2b_kernel_cutlass(
 
       // natural shape:  [N, H, V_dim, K_dim]
       // permuted shape: [N*H, K_dim/32, V_dim, 32]
+      // it is offset along each axis not index
       tma_load_4d(H0_f32_smem, &H0_tmap, 0, v_id * BV, 0, seq_id * H + head_id, h0_mbar_addr, EVICT_FIRST);
-      mbarrier_arrive_expect_tx(h0_mbar_addr, H_fp32_size);
+      mbarrier_arrive_expect_tx(h0_mbar_addr, H_fp32_size); // BV * K_dim  fp32 size
 
       for (int chunk_id = 0; chunk_id < num_chunks; chunk_id++) {
         // compute addresses
@@ -827,17 +828,17 @@ CUtensorMap encode_h_tma(void *ptr, uint64_t N, uint32_t BV, CUtensorMapDataType
 }
 
 void h_v2b(
-  TensorView K,
-  TensorView V,
-  TensorView W,
-  TensorView V_new,
-  TensorView g_cu,
-  TensorView h,
-  TensorView h0,
-  TensorView ht,
-  TensorView cu_seqlens,
-  TensorView chunk_offsets,
-  ffi::Optional<TensorView> profiler
+  TensorView K,                       // [total_T, Hg, K_dim]
+  TensorView V,                       // [pad_T, H, V_dim]
+  TensorView W,                       // [pad_T, H, K_dim]
+  TensorView V_new,                   // [pad_T, H, V_dim] = [total_num_chunks, BT, H, V_dim]
+  TensorView g_cu,                    // [total_T, H]
+  TensorView h,                       // [total_num_chunks, H, V_dim, K_dim]
+  TensorView h0,                      // [N, H, V_dim, K_dim]
+  TensorView ht,                      // [N, H, V_dim, K_dim]
+  TensorView cu_seqlens,              // [N + 1]
+  TensorView chunk_offsets,           // [N + 1]
+  ffi::Optional<TensorView> profiler  // [NUM_SMS, NUM_WARPS, 1 + num_entries * 2]
 ) {
   const int T = K.size(0);
   const int N = h0.size(0);

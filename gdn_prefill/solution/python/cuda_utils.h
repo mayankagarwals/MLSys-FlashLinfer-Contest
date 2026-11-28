@@ -403,6 +403,10 @@ void tcgen05_mma(uint32_t taddr, uint64_t a_desc, uint64_t b_desc,
 __device__ __forceinline__
 void tcgen05_mma_tmem(uint32_t taddr, uint32_t a_tmem, uint64_t b_desc,
                       uint32_t i_desc, int enable_input_d) {
+
+  /*
+  A is a TMEM address; B is a shared-memory descriptor unlike previous when both are shared memory descriptros
+  */
   asm volatile(
     "{\n\t"
     ".reg .pred p;\n\t"

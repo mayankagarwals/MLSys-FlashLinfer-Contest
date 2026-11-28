@@ -92,6 +92,7 @@ else if (N <= 32)  launch kernel<1> with 32 threads;
 else if (N <= 64)  launch kernel<2> with 64 threads;
 else if (N <= 128) launch kernel<4> with 128 threads;
 else if (N <= 256) launch kernel<8> with 256 threads;
+Our workload's maximum N is 57
   
   */
 #define DISPATCH(NUM_WARPS) else if (N <= NUM_WARPS * WARP_SIZE) \
@@ -106,5 +107,9 @@ else if (N <= 256) launch kernel<8> with 256 threads;
 
 #undef DISPATCH
 }
+
+/*
+It exposes the C++ function prep_meta_v2 through TVM’s foreign function interface (FFI), so Python can call it from the compiled module:
+*/
 
 TVM_FFI_DLL_EXPORT_TYPED_FUNC(prep_meta_v2, prep_meta_v2);
