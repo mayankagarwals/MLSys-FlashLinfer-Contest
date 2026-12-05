@@ -109,7 +109,7 @@ __global__ void GdnDecodeSmallBatch_cutlass(
   const int64_t q_head = hv_idx / kQGroupSize;
   const int64_t k_head = hv_idx / kKGroupSize;
 
-  const int64_t q_base = (batch_idx * kNumQHeads + q_head) * kHeadSize;
+  const int64_t q_base = (batch_idx * kNumQHeads + q_head) * kHeadSize; // format stored in gmem is [B, H, D]
   const int64_t k_base = (batch_idx * kNumKHeads + k_head) * kHeadSize;
   const int64_t hv_base = (batch_idx * kNumVHeads + hv_idx);
   const float beta = Sigmoid(__bfloat162float(b[hv_base]));

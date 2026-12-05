@@ -21,6 +21,9 @@ from .gdn_decode_kernel_large_batch import run as large_batch_run
 
 
 def run(q, k, v, state, A_log, a, dt_bias, b, scale):
+    # Inputs: q, k: bfloat16 [B, 1, 4, 128]; v: bfloat16 [B, 1, 8, 128];
+    # state: float32 [B, 8, 128, 128] (V, K); A_log, dt_bias: float32 [8];
+    # a, b: bfloat16 [B, 1, 8]; scale: float32 scalar.
     B = q.shape[0]
 
     if B >= 8:

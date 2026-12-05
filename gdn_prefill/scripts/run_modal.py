@@ -18,6 +18,7 @@ Setup (one-time):
 
 Run:
     modal run gdn_prefill/scripts/run_modal.py                       # all workloads
+    modal run gdn_prefill/scripts/run_modal.py --run-baseline        # official FlashInfer baseline
     modal run gdn_prefill/scripts/run_modal.py --workload-uuid <id>  # one workload
 """
 
@@ -61,6 +62,7 @@ image = (
         "huggingface_hub",
         "git+https://github.com/flashinfer-ai/flashinfer-bench.git",
     )
+    .pip_install("cupti-python")
     .env({"CUDA_HOME": "/usr/local/cuda"})
 )
 
@@ -92,44 +94,71 @@ def read_source_files() -> dict[str, str]:
 
 
 @app.function(image=image, gpu="B200:1", timeout=3600, volumes={TRACE_SET_PATH: trace_volume})
-def run_benchmark(config_toml: str, source_files: dict, workload_uuid: str = None) -> dict:
-    """Pack the solution and benchmark it on a B200.
+def run_benchmark(
+    config_toml: str,
+    source_files: dict,
+    workload_uuid: str = None,
+    run_baseline: bool = False,
+) -> dict:
+    """Pack the solution (or load the official FlashInfer baseline) and benchmark on B200.
 
-    If ``workload_uuid`` is given, only the workload whose UUID matches exactly
-    is benchmarked; otherwise all workloads run.
+    Uses single-process ``DefaultEvaluator`` (matching ``run_local_fast.py``) with CUPTI
+    so all 100 workloads finish fast with microsecond precision.
     """
-    from flashinfer_bench import Benchmark, BenchmarkConfig, BuildSpec, TraceSet
+    import ctypes
+
+    ctypes.CDLL("libcudart.so", mode=ctypes.RTLD_GLOBAL)
+
+    import torch
+    from flashinfer_bench import BuildSpec, TraceSet
     from flashinfer_bench.agents import pack_solution_from_files
+    from flashinfer_bench.bench.evaluators import DefaultEvaluator
+    from flashinfer_bench.bench.evaluators.utils import allocate_outputs
+    from flashinfer_bench.bench.utils import ResolvedEvalConfig, gen_inputs, load_safetensors
+    from flashinfer_bench.compile import BuilderRegistry
+    from flashinfer_bench.data import Solution
 
     config = tomllib.loads(config_toml)
     solution_config = config["solution"]
     build_config = config["build"]
-    language = build_config["language"]
-    rel_source_dir = build_config.get("source_dir") or f"solution/{language}"
+    def_name = solution_config["definition"]
 
-    # Reconstruct the source tree on the worker, then pack remotely.
-    workspace = Path("/workspace")
-    for rel_path, content in source_files.items():
-        if rel_path.startswith(f"{rel_source_dir}/"):
-            out = workspace / rel_path
-            out.parent.mkdir(parents=True, exist_ok=True)
-            out.write_text(content)
-    source_dir = workspace / rel_source_dir
+    if run_baseline:
+        baseline_dir = Path(TRACE_SET_PATH) / "solutions" / "baseline" / "gdn" / def_name
+        matches = sorted(baseline_dir.glob("*.json"))
+        if len(matches) != 1:
+            raise FileNotFoundError(
+                f"Expected 1 baseline solution in {baseline_dir}, found {len(matches)}: {matches}"
+            )
+        solution = Solution.model_validate_json(matches[0].read_text())
+        print(f"Loaded baseline solution: {solution.name} ({solution.definition})")
+    else:
+        language = build_config["language"]
+        rel_source_dir = build_config.get("source_dir") or f"solution/{language}"
 
-    spec = BuildSpec(
-        language=language,
-        target_hardware=["cuda"],
-        entry_point=build_config["entry_point"],
-        destination_passing_style=build_config.get("destination_passing_style", True),
-    )
-    solution = pack_solution_from_files(
-        path=str(source_dir),
-        spec=spec,
-        name=solution_config["name"],
-        definition=solution_config["definition"],
-        author=solution_config["author"],
-    )
-    print(f"Packed solution: {solution.name} ({solution.definition})")
+        # Reconstruct the source tree on the worker, then pack remotely.
+        workspace = Path("/workspace")
+        for rel_path, content in source_files.items():
+            if rel_path.startswith(f"{rel_source_dir}/"):
+                out = workspace / rel_path
+                out.parent.mkdir(parents=True, exist_ok=True)
+                out.write_text(content)
+        source_dir = workspace / rel_source_dir
+
+        spec = BuildSpec(
+            language=language,
+            target_hardware=["cuda"],
+            entry_point=build_config["entry_point"],
+            destination_passing_style=build_config.get("destination_passing_style", True),
+        )
+        solution = pack_solution_from_files(
+            path=str(source_dir),
+            spec=spec,
+            name=solution_config["name"],
+            definition=def_name,
+            author=solution_config["author"],
+        )
+        print(f"Packed solution: {solution.name} ({solution.definition})")
 
     trace_set = TraceSet.from_path(TRACE_SET_PATH)
     if solution.definition not in trace_set.definitions:
@@ -137,50 +166,64 @@ def run_benchmark(config_toml: str, source_files: dict, workload_uuid: str = Non
         raise ValueError(f"Definition '{solution.definition}' not found. Available: {available}")
 
     definition = trace_set.definitions[solution.definition]
-    workloads = trace_set.workloads.get(solution.definition, [])
-    if not workloads:
+    workload_traces = trace_set.workloads.get(solution.definition, [])
+    if not workload_traces:
         raise ValueError(f"No workloads found for '{solution.definition}'")
 
     if workload_uuid is not None:
-        matches = [w for w in workloads if w.workload.uuid == workload_uuid]
+        matches = [w for w in workload_traces if w.workload.uuid == workload_uuid]
         if not matches:
-            available = ", ".join(w.workload.uuid for w in workloads)
+            available = ", ".join(w.workload.uuid for w in workload_traces)
             raise ValueError(
                 f"Workload '{workload_uuid}' not found for definition "
                 f"'{solution.definition}'. Available: {available}"
             )
-        workloads = matches
+        workload_traces = matches
 
-    bench_config = BenchmarkConfig(warmup_runs=3, iterations=100, num_trials=5)
-    bench_trace_set = TraceSet(
-        root=trace_set.root,
-        definitions={definition.name: definition},
-        solutions={definition.name: [solution]},
-        workloads={definition.name: workloads},
-        traces={definition.name: []},
-    )
+    device = "cuda"
+    repo_path = Path(TRACE_SET_PATH)
+    registry = BuilderRegistry.get_instance()
+    runnable_ref = registry.build_reference(definition)
+    runnable = registry.build(definition, solution)
+    eval_cfg = ResolvedEvalConfig()
 
-    benchmark = Benchmark(bench_trace_set, bench_config)
-    result_trace_set = benchmark.run_all(dump_traces=True)
-
-    traces = result_trace_set.traces.get(definition.name, [])
     results = {definition.name: {}}
+    try:
+        for wt in workload_traces:
+            wl = wt.workload
+            safe_tensors = None
+            if any(inp.type == "safetensors" for inp in wl.inputs.values()):
+                safe_tensors = load_safetensors(definition, wl, repo_path)
 
-    for trace in traces:
-        if trace.evaluation:
+            inputs = gen_inputs(definition, wl, device, safe_tensors)
+            outputs_ref = allocate_outputs(definition, inputs, device)
+            runnable_ref.call_destination_passing(*inputs, *outputs_ref)
+            torch.cuda.synchronize()
+
+            ev = DefaultEvaluator.evaluate(
+                definition,
+                runnable,
+                inputs=[inputs],
+                ref_outputs=[outputs_ref],
+                ref_mean_latency_ms=1.0,
+                cfg=eval_cfg,
+                log_path="/tmp/flashinfer-bench",
+                device=device,
+            )
             entry = {
-                "status": trace.evaluation.status.value,
-                "solution": trace.solution,
-                "log": trace.evaluation.log,
+                "status": ev.status.value,
+                "solution": solution.name,
+                "axes": dict(wl.axes),
+                "log": ev.log,
             }
-            if trace.evaluation.performance:
-                entry["latency_ms"] = trace.evaluation.performance.latency_ms
-                entry["reference_latency_ms"] = trace.evaluation.performance.reference_latency_ms
-                entry["speedup_factor"] = trace.evaluation.performance.speedup_factor
-            if trace.evaluation.correctness:
-                entry["max_abs_error"] = trace.evaluation.correctness.max_absolute_error
-                entry["max_rel_error"] = trace.evaluation.correctness.max_relative_error
-            results[definition.name][trace.workload.uuid] = entry
+            if ev.performance:
+                entry["latency_ms"] = ev.performance.latency_ms
+            if ev.correctness:
+                entry["max_abs_error"] = ev.correctness.max_absolute_error
+                entry["max_rel_error"] = ev.correctness.max_relative_error
+            results[definition.name][wl.uuid] = entry
+    finally:
+        runnable.cleanup()
 
     return results
 
@@ -189,15 +232,24 @@ def print_results(results: dict):
     """Print benchmark results in a formatted way."""
     for def_name, traces in results.items():
         print(f"\n{def_name}:")
+        total_us = 0.0
+        passed = 0
         for workload_uuid, result in traces.items():
             status = result.get("status")
-            print(f"  Workload {workload_uuid[:8]}...: {status}", end="")
+            axes = result.get("axes", {})
+            t_str = (
+                f" (T={axes['total_seq_len']:5d}, N={axes['num_seqs']:2d})"
+                if "total_seq_len" in axes
+                else ""
+            )
+            print(f"  Workload {workload_uuid[:8]}...{t_str}: {status}", end="")
 
             if result.get("latency_ms") is not None:
-                print(f" | {result['latency_ms']:.3f} ms", end="")
-
-            if result.get("speedup_factor") is not None:
-                print(f" | {result['speedup_factor']:.2f}x speedup", end="")
+                us = result["latency_ms"] * 1e3
+                total_us += us
+                print(f" | {us:7.2f} us", end="")
+            if status == "PASSED":
+                passed += 1
 
             if result.get("max_abs_error") is not None:
                 abs_err = result["max_abs_error"]
@@ -213,22 +265,28 @@ def print_results(results: dict):
                     print(f"    {log_line}")
                 print("    --- end log ---")
 
+        print(f"\nSummary: {passed}/{len(traces)} PASSED | total = {total_us:.2f} us")
+
 
 @app.local_entrypoint()
-def main(workload_uuid: str = None):
+def main(workload_uuid: str = None, run_baseline: bool = False):
     """Read source files locally, then pack + benchmark on Modal.
 
-    Pass ``--workload-uuid <uuid>`` to benchmark the single workload whose UUID
-    matches exactly; omit it to run all workloads.
+    Pass ``--workload-uuid <uuid>`` to benchmark a single workload;
+    pass ``--run-baseline`` to benchmark the official FlashInfer baseline.
     """
-    source_files = read_source_files()
-    config_toml = source_files["config.toml"]
+    config_toml = (PROJECT_ROOT / "config.toml").read_text()
+    source_files = {} if run_baseline else read_source_files()
 
-    if workload_uuid:
-        print(f"Sending sources to Modal; benchmarking workload {workload_uuid} on B200...")
-    else:
-        print("Sending sources to Modal; benchmarking all workloads on B200...")
-    results = run_benchmark.remote(config_toml, source_files, workload_uuid=workload_uuid)
+    target = "official FlashInfer baseline" if run_baseline else "local solution"
+    scope = f"workload {workload_uuid}" if workload_uuid else "all workloads"
+    print(f"Benchmarking {target} ({scope}) on Modal B200...")
+    results = run_benchmark.remote(
+        config_toml,
+        source_files,
+        workload_uuid=workload_uuid,
+        run_baseline=run_baseline,
+    )
 
     if not results:
         print("No results returned!")
